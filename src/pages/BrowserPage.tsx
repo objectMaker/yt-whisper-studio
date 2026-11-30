@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   ArrowRight,
   Captions,
+  Copy,
   Download,
   Globe2,
   Loader2,
@@ -159,6 +160,31 @@ export default function BrowserPage({
 
   const downloadUrl = videoId ? `https://www.youtube.com/watch?v=${videoId}` : currentUrl;
 
+  const copyDownloadUrl = async () => {
+    if (!downloadUrl) {
+      notify("当前没有可复制的视频链接", "err");
+      return;
+    }
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(downloadUrl);
+      } else {
+        const textarea = document.createElement("textarea");
+        textarea.value = downloadUrl;
+        textarea.style.position = "fixed";
+        textarea.style.opacity = "0";
+        document.body.appendChild(textarea);
+        textarea.select();
+        const ok = document.execCommand("copy");
+        document.body.removeChild(textarea);
+        if (!ok) throw new Error("浏览器拒绝复制");
+      }
+      notify("已复制视频链接");
+    } catch (e) {
+      notify(`复制失败：${String(e)}`, "err");
+    }
+  };
+
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div className="flex shrink-0 items-center gap-2 border-b border-border/60 px-4 py-2.5">
@@ -256,9 +282,15 @@ export default function BrowserPage({
                 </Badge>
                 <span className="font-mono text-[10px] text-muted-foreground">{videoId}</span>
               </div>
-              <p className="mt-1.5 truncate text-xs text-muted-foreground" title={downloadUrl ?? ""}>
-                {downloadUrl}
-              </p>
+              <button
+                type="button"
+                onClick={() => void copyDownloadUrl()}
+                title="点击复制视频链接"
+                className="mt-1.5 flex max-w-full items-center gap-1.5 text-left text-xs text-muted-foreground transition hover:text-foreground"
+              >
+                <span className="truncate">{downloadUrl}</span>
+                <Copy className="size-3 shrink-0 opacity-70" />
+              </button>
               <div className="mt-1.5 flex items-center gap-3 text-[11px] text-muted-foreground/80">
                 <span className="flex items-center gap-1">
                   <Music4 className="size-3" /> MP3 {settings?.extractMp3 ? "开" : "关"}
