@@ -76,7 +76,13 @@ pub struct Task {
     pub extract_mp3: bool,
     #[serde(default)]
     pub transcribe: bool,
+    #[serde(default = "default_true")]
+    pub word_timestamps: bool,
     pub log: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Task {
@@ -104,6 +110,7 @@ impl Task {
             file_size: None,
             extract_mp3: false,
             transcribe: false,
+            word_timestamps: true,
             log: Vec::new(),
         }
     }
@@ -129,6 +136,8 @@ pub struct TranscribeOptions {
     pub model: Option<String>,
     #[serde(default)]
     pub language: Option<String>,
+    #[serde(default, alias = "word_timestamps")]
+    pub word_timestamps: Option<bool>,
 }
 
 fn now_ms() -> u64 {
@@ -326,6 +335,7 @@ pub fn retry(app: &AppHandle, id: &str) -> Result<(), String> {
         let opts = TranscribeOptions {
             model: task.model.clone(),
             language: None,
+            word_timestamps: Some(task.word_timestamps),
         };
         reset_for_retry(app, id);
         tauri::async_runtime::spawn(async move {
@@ -673,6 +683,44 @@ pub(crate) struct WhisperOutput {
     pub json_path: Option<PathBuf>,
 }
 
+fn build_whisper_args(
+    short_model: &Path,
+    short_wav: &Path,
+    output_prefix: &str,
+    language: &str,
+    cpu_only: bool,
+    word_timestamps: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        "-m".to_string(),
+        short_model.to_string_lossy().to_string(),
+        "-f".to_string(),
+        short_wav.to_string_lossy().to_string(),
+        "-osrt".to_string(),
+    ];
+    if word_timestamps {
+        args.push("-ojf".to_string());
+    }
+    args.extend([
+        "-of".to_string(),
+        output_prefix.to_string(),
+        "-pp".to_string(),
+        "-t".to_string(),
+        std::thread::available_parallelism()
+            .map(|v| v.get().min(16))
+            .unwrap_or(4)
+            .to_string(),
+    ]);
+    if cpu_only {
+        args.push("-ng".into());
+    }
+    if !language.is_empty() && language != "auto" {
+        args.push("-l".into());
+        args.push(language.to_string());
+    }
+    args
+}
+
 async fn run_whisper(
     app: &AppHandle,
     task_id: &str,
@@ -683,6 +731,7 @@ async fn run_whisper(
     base_progress: f64,
     span: f64,
     cpu_only: bool,
+    word_timestamps: bool,
 ) -> Result<WhisperOutput, String> {
     let prefix = wav.with_extension("");
     let short_whisper = to_short_path(whisper);
@@ -690,29 +739,14 @@ async fn run_whisper(
     let short_wav = to_short_path(wav);
     let short_prefix = to_short_path(&prefix);
     let of = short_prefix.to_string_lossy().to_string();
-    let mut args = vec![
-        "-m".to_string(),
-        short_model.to_string_lossy().to_string(),
-        "-f".to_string(),
-        short_wav.to_string_lossy().to_string(),
-        "-osrt".to_string(),
-        "-ojf".to_string(),
-        "-of".to_string(),
-        of,
-        "-pp".to_string(),
-        "-t".to_string(),
-        std::thread::available_parallelism()
-            .map(|v| v.get().min(16))
-            .unwrap_or(4)
-            .to_string(),
-    ];
-    if cpu_only {
-        args.push("-ng".into());
-    }
-    if !language.is_empty() && language != "auto" {
-        args.push("-l".into());
-        args.push(language.to_string());
-    }
+    let args = build_whisper_args(
+        &short_model,
+        &short_wav,
+        &of,
+        language,
+        cpu_only,
+        word_timestamps,
+    );
     let mut last_emit = 0f64;
     let code = run_process(app, task_id, &short_whisper, &args, |line| {
         if let Some(pct) = parse_whisper_progress(line) {
@@ -745,7 +779,9 @@ async fn run_whisper(
         }
     };
     if let Some(actual_srt) = srt_path {
-        let actual_json = if json.exists() {
+        let actual_json = if !word_timestamps {
+            None
+        } else if json.exists() {
             Some(json)
         } else {
             let short_json = short_prefix.with_extension("json");
@@ -1127,6 +1163,7 @@ async fn do_download(app: &AppHandle, task_id: &str, url: &str, opts: &DownloadO
             80.0,
             19.0,
             backend == "cpu",
+            true,
         )
         .await?;
         let transcribe_secs = transcribe_clock.elapsed().as_secs_f64();
@@ -1203,6 +1240,7 @@ pub fn start_transcribe(app: AppHandle, paths: Vec<String>, opts: TranscribeOpti
             .to_string();
         task.file_path = Some(path.to_string_lossy().to_string());
         task.file_size = std::fs::metadata(&path).ok().map(|m| m.len());
+        task.word_timestamps = opts.word_timestamps.unwrap_or(true);
         let snapshot = task.clone();
         {
             let state = app.state::<AppState>();
@@ -1304,6 +1342,7 @@ async fn do_transcribe(
         12.0,
         87.0,
         backend == "cpu",
+        opts.word_timestamps.unwrap_or(true),
     )
     .await?;
     let transcribe_secs = transcribe_clock.elapsed().as_secs_f64();
@@ -1550,5 +1589,45 @@ mod tests {
             short_non_existing.file_name().unwrap(),
             "audio.wav"
         );
+    }
+
+    #[test]
+    fn build_whisper_args_respects_word_timestamps_flag() {
+        let with_words = build_whisper_args(
+            Path::new("model.bin"),
+            Path::new("audio.wav"),
+            "out",
+            "en",
+            false,
+            true,
+        );
+        assert!(with_words.contains(&"-osrt".to_string()));
+        assert!(with_words.contains(&"-ojf".to_string()));
+
+        let srt_only = build_whisper_args(
+            Path::new("model.bin"),
+            Path::new("audio.wav"),
+            "out",
+            "en",
+            true,
+            false,
+        );
+        assert!(srt_only.contains(&"-osrt".to_string()));
+        assert!(!srt_only.contains(&"-ojf".to_string()));
+        assert!(srt_only.contains(&"-ng".to_string()));
+    }
+
+    #[test]
+    fn transcribe_options_deserializes_word_timestamps_flags() {
+        let snake: TranscribeOptions =
+            serde_json::from_str(r#"{"language":"en","word_timestamps":false}"#).unwrap();
+        assert_eq!(snake.word_timestamps, Some(false));
+
+        let camel: TranscribeOptions =
+            serde_json::from_str(r#"{"language":"en","wordTimestamps":false}"#).unwrap();
+        assert_eq!(camel.word_timestamps, Some(false));
+
+        let omitted: TranscribeOptions = serde_json::from_str(r#"{"language":"en"}"#).unwrap();
+        assert_eq!(omitted.word_timestamps, None);
     }
 }

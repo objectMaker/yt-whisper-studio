@@ -121,6 +121,7 @@ fn handle(mut request: Request, app: &AppHandle) {
         let options = TranscribeOptions {
             model: body.model,
             language: body.language,
+            word_timestamps: body.word_timestamps,
         };
         match tasks::start_transcribe(app.clone(), body.paths, options) {
             Ok(created) if !created.is_empty() => {
@@ -228,6 +229,8 @@ struct TranscribeReq {
     model: Option<String>,
     #[serde(default)]
     language: Option<String>,
+    #[serde(default, alias = "wordTimestamps")]
+    word_timestamps: Option<bool>,
 }
 
 fn is_youtube_url(url: &str) -> bool {
