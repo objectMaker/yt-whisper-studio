@@ -101,6 +101,56 @@ pub fn whisper_dir_for(app: &AppHandle, backend: &str) -> PathBuf {
     }
 }
 
+pub const VAD_MODEL_FILES: &[&str] = &["ggml-silero-v6.2.0.bin", "ggml-silero-v5.1.2.bin"];
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WhisperCaps {
+    pub vad: bool,
+    pub vad_model: bool,
+    pub vad_threshold: bool,
+    pub vad_speech_pad_ms: bool,
+    pub vad_max_speech_duration_s: bool,
+    pub max_context: bool,
+}
+
+pub fn parse_whisper_capabilities(help_text: &str) -> WhisperCaps {
+    WhisperCaps {
+        vad: help_text.contains("--vad "),
+        vad_model: help_text.contains("--vad-model"),
+        vad_threshold: help_text.contains("--vad-threshold"),
+        vad_speech_pad_ms: help_text.contains("--vad-speech-pad-ms"),
+        vad_max_speech_duration_s: help_text.contains("--vad-max-speech-duration-s"),
+        max_context: help_text.contains("--max-context"),
+    }
+}
+
+pub fn probe_whisper_capabilities(whisper: &Path) -> WhisperCaps {
+    let mut cmd = Command::new(whisper);
+    cmd.arg("--help")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let Ok(out) = cmd.output() else {
+        return WhisperCaps::default();
+    };
+    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+    text.push('\n');
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    parse_whisper_capabilities(&text)
+}
+
+pub fn vad_model_path(app: &AppHandle) -> Option<PathBuf> {
+    let dir = models_dir(app);
+    for file in VAD_MODEL_FILES {
+        let p = dir.join(file);
+        if fs::metadata(&p).map(|m| m.len()).unwrap_or(0) > 500_000 {
+            return Some(p);
+        }
+    }
+    None
+}
+
 pub fn models_dir(app: &AppHandle) -> PathBuf {
     app_data_dir(app).join("models")
 }
@@ -593,4 +643,63 @@ pub async fn ensure_model(app: &AppHandle, id: &str) -> Result<PathBuf, String> 
         }
     }
     Err(format!("模型下载失败: {last_err}"))
+}
+
+pub async fn ensure_vad_model(app: &AppHandle) -> Result<PathBuf, String> {
+    if let Some(existing) = vad_model_path(app) {
+        return Ok(existing);
+    }
+    let dir = models_dir(app);
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .map_err(|e| e.to_string())?;
+    clear_asset_cancel(app, "model", "silero-vad");
+    let mut last_err = String::new();
+    for file in VAD_MODEL_FILES {
+        let dest = dir.join(file);
+        let urls = crate::net::model_candidates(&format!(
+            "https://huggingface.co/ggml-org/whisper-vad/resolve/main/{}",
+            file
+        ));
+        for url in urls {
+            match download_to(app, &url, &dest, "model", "silero-vad").await {
+                Ok(()) => {
+                    if fs::metadata(&dest).map(|m| m.len()).unwrap_or(0) > 500_000 {
+                        return Ok(dest);
+                    }
+                    last_err = format!("VAD 模型 {file} 文件不完整");
+                    let _ = fs::remove_file(&dest);
+                }
+                Err(e) if is_asset_canceled(app, "model", "silero-vad") => return Err(e),
+                Err(e) => last_err = e,
+            }
+        }
+    }
+    Err(format!("Silero VAD 模型下载失败: {last_err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_whisper_capabilities_detects_vad_and_context_flags() {
+        let modern = "\
+  -mc N,     --max-context N                 [-1     ] maximum number of text context tokens\n\
+             --vad                           [false  ] enable Voice Activity Detection (VAD)\n\
+  -vm FNAME, --vad-model FNAME               [       ] VAD model path\n\
+  -vt N,     --vad-threshold N               [0.50   ] VAD threshold\n\
+  -vmsd N,   --vad-max-speech-duration-s   N [FLT_MAX] VAD max speech duration\n\
+  -vp N,     --vad-speech-pad-ms           N [30     ] VAD speech padding\n";
+        let caps = parse_whisper_capabilities(modern);
+        assert!(caps.vad);
+        assert!(caps.vad_model);
+        assert!(caps.vad_threshold);
+        assert!(caps.vad_speech_pad_ms);
+        assert!(caps.vad_max_speech_duration_s);
+        assert!(caps.max_context);
+
+        let legacy = "  -m FNAME, --model FNAME\n  -osrt, --output-srt\n";
+        assert_eq!(parse_whisper_capabilities(legacy), WhisperCaps::default());
+    }
 }

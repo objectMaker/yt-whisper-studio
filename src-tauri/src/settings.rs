@@ -23,6 +23,15 @@ pub struct Settings {
     /// 推理设备：auto / cpu / gpu
     #[serde(default = "default_compute")]
     pub compute: String,
+    /// 启用 whisper.cpp 原生 Silero VAD 静音裁剪，防止片头配乐/静音段产生幻觉
+    #[serde(default = "default_true")]
+    pub vad_enabled: bool,
+    /// Silero VAD 语音判定阈值（默认 0.45，兼顾影视轻气声与防静音幻觉）
+    #[serde(default = "default_vad_threshold")]
+    pub vad_threshold: f32,
+    /// whisper.cpp --max-context 上限（64 抑制长上下文复读雪崩；-1 全量，0 禁用上下文）
+    #[serde(default = "default_max_context")]
+    pub max_context: i32,
 }
 
 fn default_compute() -> String {
@@ -35,6 +44,14 @@ fn default_concurrency() -> u32 {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_vad_threshold() -> f32 {
+    0.45
+}
+
+fn default_max_context() -> i32 {
+    64
 }
 
 impl Default for Settings {
@@ -58,6 +75,9 @@ impl Default for Settings {
             cookies_file: String::new(),
             auto_download_model: true,
             compute: default_compute(),
+            vad_enabled: true,
+            vad_threshold: default_vad_threshold(),
+            max_context: default_max_context(),
         }
     }
 }

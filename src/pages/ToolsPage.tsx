@@ -553,6 +553,11 @@ export default function ToolsPage({
                       desc: "转录前自动补齐所需模型",
                     },
                     {
+                      key: "vadEnabled" as const,
+                      label: "启用 Silero VAD 静音裁剪",
+                      desc: "剔除片头配乐与静音段防幻觉（耳语密集片可关闭）",
+                    },
+                    {
                       key: "useEmbeddedCookies" as const,
                       label: "复用内置浏览器 Cookie",
                       desc: "使用 WebView2 会话自动携带登录态",
@@ -569,7 +574,7 @@ export default function ToolsPage({
                         <div className="text-[10px] text-muted-foreground">{item.desc}</div>
                       </div>
                       <Switch
-                        checked={form[item.key]}
+                        checked={Boolean(form[item.key] ?? (item.key === "vadEnabled"))}
                         onCheckedChange={(v) => patch({ [item.key]: v } as Partial<Settings>)}
                       />
                     </label>

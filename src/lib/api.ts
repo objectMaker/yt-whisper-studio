@@ -53,6 +53,9 @@ export interface Settings {
   cookiesFile: string;
   autoDownloadModel: boolean;
   compute: "auto" | "cpu" | "gpu";
+  vadEnabled?: boolean;
+  vadThreshold?: number;
+  maxContext?: number;
 }
 
 export interface ToolInfo {
@@ -144,6 +147,9 @@ const mockSettings: Settings = {
   cookiesFile: "",
   autoDownloadModel: true,
   compute: "auto",
+  vadEnabled: true,
+  vadThreshold: 0.45,
+  maxContext: 64,
 };
 
 const mockToolchain: ToolchainStatus = {

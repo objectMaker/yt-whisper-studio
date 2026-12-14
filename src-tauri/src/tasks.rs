@@ -690,6 +690,11 @@ fn build_whisper_args(
     language: &str,
     cpu_only: bool,
     word_timestamps: bool,
+    short_vad_model: Option<&Path>,
+    caps: &tools::WhisperCaps,
+    vad_enabled: bool,
+    vad_threshold: f32,
+    max_context: i32,
 ) -> Vec<String> {
     let mut args = vec![
         "-m".to_string(),
@@ -718,7 +723,74 @@ fn build_whisper_args(
         args.push("-l".into());
         args.push(language.to_string());
     }
+    if vad_enabled && caps.vad && caps.vad_model {
+        if let Some(vm) = short_vad_model {
+            args.push("--vad".into());
+            args.push("--vad-model".into());
+            args.push(vm.to_string_lossy().to_string());
+            if caps.vad_threshold {
+                args.push("--vad-threshold".into());
+                args.push(format!("{:.2}", vad_threshold.clamp(0.1, 0.95)));
+            }
+            if caps.vad_speech_pad_ms {
+                args.push("--vad-speech-pad-ms".into());
+                args.push("150".into());
+            }
+            if caps.vad_max_speech_duration_s {
+                args.push("--vad-max-speech-duration-s".into());
+                args.push("28".into());
+            }
+        }
+    }
+    if max_context >= 0 && caps.max_context {
+        args.push("--max-context".into());
+        args.push(max_context.to_string());
+    }
     args
+}
+
+async fn resolve_vad_for_whisper(
+    app: &AppHandle,
+    task_id: &str,
+    settings: &Settings,
+    caps: &tools::WhisperCaps,
+) -> Option<PathBuf> {
+    if !settings.vad_enabled {
+        patch(app, task_id, |t| {
+            push_log(t, "Silero VAD: 已在设置中关闭");
+        });
+        return None;
+    }
+    if !caps.vad || !caps.vad_model {
+        patch(app, task_id, |t| {
+            push_log(
+                t,
+                "Silero VAD: 当前 whisper-cli 不支持 --vad 参数，已跳过（建议更新 whisper 组件）",
+            );
+        });
+        return None;
+    }
+    if let Some(p) = tools::vad_model_path(app) {
+        return Some(p);
+    }
+    if !settings.auto_download_model {
+        patch(app, task_id, |t| {
+            push_log(t, "Silero VAD: 缺少模型文件且已关闭自动下载，已跳过 VAD");
+        });
+        return None;
+    }
+    patch(app, task_id, |t| {
+        push_log(t, "正在准备 Silero VAD 模型…");
+    });
+    match tools::ensure_vad_model(app).await {
+        Ok(p) => Some(p),
+        Err(e) => {
+            patch(app, task_id, |t| {
+                push_log(t, &format!("Silero VAD 模型准备失败，已降级无 VAD 转录: {e}"));
+            });
+            None
+        }
+    }
 }
 
 async fn run_whisper(
@@ -732,6 +804,7 @@ async fn run_whisper(
     span: f64,
     cpu_only: bool,
     word_timestamps: bool,
+    settings: &Settings,
 ) -> Result<WhisperOutput, String> {
     let prefix = wav.with_extension("");
     let short_whisper = to_short_path(whisper);
@@ -739,6 +812,28 @@ async fn run_whisper(
     let short_wav = to_short_path(wav);
     let short_prefix = to_short_path(&prefix);
     let of = short_prefix.to_string_lossy().to_string();
+    let caps = tools::probe_whisper_capabilities(&short_whisper);
+    let vad_model = resolve_vad_for_whisper(app, task_id, settings, &caps).await;
+    let short_vad = vad_model.as_deref().map(to_short_path);
+    let vad_active = short_vad.is_some();
+    let mc_active = settings.max_context >= 0 && caps.max_context;
+    patch(app, task_id, |t| {
+        push_log(
+            t,
+            &format!(
+                "ASR 参数: VAD={} (thr={:.2}, pad={}, max_speech={}), max_context={}",
+                if vad_active { "on" } else { "off" },
+                settings.vad_threshold,
+                if vad_active && caps.vad_speech_pad_ms { "150ms" } else { "default" },
+                if vad_active && caps.vad_max_speech_duration_s { "28s" } else { "default" },
+                if mc_active {
+                    settings.max_context.to_string()
+                } else {
+                    "default(-1)".to_string()
+                }
+            ),
+        );
+    });
     let args = build_whisper_args(
         &short_model,
         &short_wav,
@@ -746,6 +841,11 @@ async fn run_whisper(
         language,
         cpu_only,
         word_timestamps,
+        short_vad.as_deref(),
+        &caps,
+        settings.vad_enabled,
+        settings.vad_threshold,
+        settings.max_context,
     );
     let mut last_emit = 0f64;
     let code = run_process(app, task_id, &short_whisper, &args, |line| {
@@ -1164,6 +1264,7 @@ async fn do_download(app: &AppHandle, task_id: &str, url: &str, opts: &DownloadO
             19.0,
             backend == "cpu",
             true,
+            &settings,
         )
         .await?;
         let transcribe_secs = transcribe_clock.elapsed().as_secs_f64();
@@ -1288,7 +1389,7 @@ async fn do_transcribe(
     let ffmpeg = tools::resolve_exe(app, "ffmpeg")
         .ok_or_else(|| "未找到 ffmpeg，请先在「工具链」页面一键安装".to_string())?;
     let (backend, whisper) = whisper_backend(app, &settings);
-    let model_id = opts.model.clone().unwrap_or(settings.model);
+    let model_id = opts.model.clone().unwrap_or_else(|| settings.model.clone());
     let model = match tools::model_path(app, &model_id) {
         Some(p) if p.exists() => p,
         _ if settings.auto_download_model => {
@@ -1343,6 +1444,7 @@ async fn do_transcribe(
         87.0,
         backend == "cpu",
         opts.word_timestamps.unwrap_or(true),
+        &settings,
     )
     .await?;
     let transcribe_secs = transcribe_clock.elapsed().as_secs_f64();
@@ -1593,6 +1695,7 @@ mod tests {
 
     #[test]
     fn build_whisper_args_respects_word_timestamps_flag() {
+        let caps = tools::WhisperCaps::default();
         let with_words = build_whisper_args(
             Path::new("model.bin"),
             Path::new("audio.wav"),
@@ -1600,9 +1703,16 @@ mod tests {
             "en",
             false,
             true,
+            None,
+            &caps,
+            true,
+            0.45,
+            64,
         );
         assert!(with_words.contains(&"-osrt".to_string()));
         assert!(with_words.contains(&"-ojf".to_string()));
+        assert!(!with_words.contains(&"--vad".to_string()));
+        assert!(!with_words.contains(&"--max-context".to_string()));
 
         let srt_only = build_whisper_args(
             Path::new("model.bin"),
@@ -1611,10 +1721,64 @@ mod tests {
             "en",
             true,
             false,
+            None,
+            &caps,
+            false,
+            0.45,
+            64,
         );
         assert!(srt_only.contains(&"-osrt".to_string()));
         assert!(!srt_only.contains(&"-ojf".to_string()));
         assert!(srt_only.contains(&"-ng".to_string()));
+    }
+
+    #[test]
+    fn build_whisper_args_injects_vad_and_max_context_when_supported() {
+        let caps = tools::WhisperCaps {
+            vad: true,
+            vad_model: true,
+            vad_threshold: true,
+            vad_speech_pad_ms: true,
+            vad_max_speech_duration_s: true,
+            max_context: true,
+        };
+        let args = build_whisper_args(
+            Path::new("model.bin"),
+            Path::new("audio.wav"),
+            "out",
+            "en",
+            false,
+            true,
+            Some(Path::new("silero.bin")),
+            &caps,
+            true,
+            0.45,
+            64,
+        );
+        assert!(args.windows(2).any(|w| w == ["--vad-model", "silero.bin"]));
+        assert!(args.windows(2).any(|w| w == ["--vad-threshold", "0.45"]));
+        assert!(args.windows(2).any(|w| w == ["--vad-speech-pad-ms", "150"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["--vad-max-speech-duration-s", "28"]));
+        assert!(args.windows(2).any(|w| w == ["--max-context", "64"]));
+        assert!(args.contains(&"--vad".to_string()));
+
+        let no_vad = build_whisper_args(
+            Path::new("model.bin"),
+            Path::new("audio.wav"),
+            "out",
+            "en",
+            false,
+            true,
+            Some(Path::new("silero.bin")),
+            &caps,
+            false,
+            0.45,
+            -1,
+        );
+        assert!(!no_vad.contains(&"--vad".to_string()));
+        assert!(!no_vad.contains(&"--max-context".to_string()));
     }
 
     #[test]

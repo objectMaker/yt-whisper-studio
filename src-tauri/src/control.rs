@@ -192,7 +192,10 @@ fn health_payload(app: &AppHandle) -> Value {
         "settings": {
             "outputDir": settings.output_dir,
             "language": settings.language,
-            "model": settings.model
+            "model": settings.model,
+            "vadEnabled": settings.vad_enabled,
+            "vadThreshold": settings.vad_threshold,
+            "maxContext": settings.max_context
         },
         "taskCount": task_count,
         "cookiesReady": ready,
