@@ -690,6 +690,8 @@ fn build_whisper_args(
     language: &str,
     cpu_only: bool,
     word_timestamps: bool,
+    caps: &tools::WhisperCaps,
+    max_context: i32,
 ) -> Vec<String> {
     let mut args = vec![
         "-m".to_string(),
@@ -718,6 +720,10 @@ fn build_whisper_args(
         args.push("-l".into());
         args.push(language.to_string());
     }
+    if max_context >= 0 && caps.max_context {
+        args.push("--max-context".into());
+        args.push(max_context.to_string());
+    }
     args
 }
 
@@ -732,6 +738,7 @@ async fn run_whisper(
     span: f64,
     cpu_only: bool,
     word_timestamps: bool,
+    max_context: i32,
 ) -> Result<WhisperOutput, String> {
     let prefix = wav.with_extension("");
     let short_whisper = to_short_path(whisper);
@@ -739,6 +746,21 @@ async fn run_whisper(
     let short_wav = to_short_path(wav);
     let short_prefix = to_short_path(&prefix);
     let of = short_prefix.to_string_lossy().to_string();
+    let caps = tools::probe_whisper_capabilities(&short_whisper);
+    let mc_active = max_context >= 0 && caps.max_context;
+    patch(app, task_id, |t| {
+        push_log(
+            t,
+            &format!(
+                "ASR 参数: max_context={}",
+                if mc_active {
+                    max_context.to_string()
+                } else {
+                    "default(-1)".to_string()
+                }
+            ),
+        );
+    });
     let args = build_whisper_args(
         &short_model,
         &short_wav,
@@ -746,6 +768,8 @@ async fn run_whisper(
         language,
         cpu_only,
         word_timestamps,
+        &caps,
+        max_context,
     );
     let mut last_emit = 0f64;
     let code = run_process(app, task_id, &short_whisper, &args, |line| {
@@ -1164,6 +1188,7 @@ async fn do_download(app: &AppHandle, task_id: &str, url: &str, opts: &DownloadO
             19.0,
             backend == "cpu",
             true,
+            settings.max_context,
         )
         .await?;
         let transcribe_secs = transcribe_clock.elapsed().as_secs_f64();
@@ -1343,6 +1368,7 @@ async fn do_transcribe(
         87.0,
         backend == "cpu",
         opts.word_timestamps.unwrap_or(true),
+        settings.max_context,
     )
     .await?;
     let transcribe_secs = transcribe_clock.elapsed().as_secs_f64();
@@ -1593,6 +1619,7 @@ mod tests {
 
     #[test]
     fn build_whisper_args_respects_word_timestamps_flag() {
+        let caps = tools::WhisperCaps::default();
         let with_words = build_whisper_args(
             Path::new("model.bin"),
             Path::new("audio.wav"),
@@ -1600,6 +1627,8 @@ mod tests {
             "en",
             false,
             true,
+            &caps,
+            -1,
         );
         assert!(with_words.contains(&"-osrt".to_string()));
         assert!(with_words.contains(&"-ojf".to_string()));
@@ -1611,10 +1640,53 @@ mod tests {
             "en",
             true,
             false,
+            &caps,
+            -1,
         );
         assert!(srt_only.contains(&"-osrt".to_string()));
         assert!(!srt_only.contains(&"-ojf".to_string()));
         assert!(srt_only.contains(&"-ng".to_string()));
+    }
+
+    #[test]
+    fn build_whisper_args_injects_max_context_when_supported() {
+        let caps_ok = tools::WhisperCaps { max_context: true };
+        let args = build_whisper_args(
+            Path::new("model.bin"),
+            Path::new("audio.wav"),
+            "out",
+            "en",
+            false,
+            true,
+            &caps_ok,
+            64,
+        );
+        assert!(args.windows(2).any(|w| w == ["--max-context", "64"]));
+
+        let disabled = build_whisper_args(
+            Path::new("model.bin"),
+            Path::new("audio.wav"),
+            "out",
+            "en",
+            false,
+            true,
+            &caps_ok,
+            -1,
+        );
+        assert!(!disabled.contains(&"--max-context".to_string()));
+
+        let caps_missing = tools::WhisperCaps { max_context: false };
+        let fallback = build_whisper_args(
+            Path::new("model.bin"),
+            Path::new("audio.wav"),
+            "out",
+            "en",
+            false,
+            true,
+            &caps_missing,
+            64,
+        );
+        assert!(!fallback.contains(&"--max-context".to_string()));
     }
 
     #[test]

@@ -23,6 +23,9 @@ pub struct Settings {
     /// 推理设备：auto / cpu / gpu
     #[serde(default = "default_compute")]
     pub compute: String,
+    /// whisper.cpp --max-context 上限（64 抑制长上下文复读雪崩；-1 关闭限制）
+    #[serde(default = "default_max_context")]
+    pub max_context: i32,
 }
 
 fn default_compute() -> String {
@@ -35,6 +38,10 @@ fn default_concurrency() -> u32 {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_max_context() -> i32 {
+    64
 }
 
 impl Default for Settings {
@@ -58,6 +65,7 @@ impl Default for Settings {
             cookies_file: String::new(),
             auto_download_model: true,
             compute: default_compute(),
+            max_context: default_max_context(),
         }
     }
 }

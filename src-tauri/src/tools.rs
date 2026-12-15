@@ -105,6 +105,33 @@ pub fn models_dir(app: &AppHandle) -> PathBuf {
     app_data_dir(app).join("models")
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WhisperCaps {
+    pub max_context: bool,
+}
+
+pub fn parse_whisper_capabilities(help_text: &str) -> WhisperCaps {
+    WhisperCaps {
+        max_context: help_text.contains("--max-context"),
+    }
+}
+
+pub fn probe_whisper_capabilities(whisper: &Path) -> WhisperCaps {
+    let mut cmd = Command::new(whisper);
+    cmd.arg("--help")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let Ok(out) = cmd.output() else {
+        return WhisperCaps::default();
+    };
+    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+    text.push('\n');
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    parse_whisper_capabilities(&text)
+}
+
 pub fn model_path(app: &AppHandle, id: &str) -> Option<PathBuf> {
     MODELS
         .iter()
@@ -593,4 +620,18 @@ pub async fn ensure_model(app: &AppHandle, id: &str) -> Result<PathBuf, String> 
         }
     }
     Err(format!("模型下载失败: {last_err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_whisper_capabilities_detects_max_context() {
+        let with_mc = "  -mc N,     --max-context N        [-1     ] maximum number of text context tokens\n";
+        assert_eq!(parse_whisper_capabilities(with_mc), WhisperCaps { max_context: true });
+
+        let legacy = "  -t N,      --threads N            [4      ] number of threads\n";
+        assert_eq!(parse_whisper_capabilities(legacy), WhisperCaps { max_context: false });
+    }
 }
