@@ -54,6 +54,7 @@ export interface Settings {
   autoDownloadModel: boolean;
   compute: "auto" | "cpu" | "gpu";
   vadEnabled?: boolean;
+  vadMode?: "pyannote_cut_merge" | "silero" | "off";
   vadThreshold?: number;
   maxContext?: number;
 }
@@ -148,7 +149,8 @@ const mockSettings: Settings = {
   autoDownloadModel: true,
   compute: "auto",
   vadEnabled: true,
-  vadThreshold: 0.45,
+  vadMode: "pyannote_cut_merge",
+  vadThreshold: 0.25,
   maxContext: 64,
 };
 

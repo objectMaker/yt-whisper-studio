@@ -194,6 +194,7 @@ fn health_payload(app: &AppHandle) -> Value {
             "language": settings.language,
             "model": settings.model,
             "vadEnabled": settings.vad_enabled,
+            "vadMode": settings.effective_vad_mode(),
             "vadThreshold": settings.vad_threshold,
             "maxContext": settings.max_context
         },

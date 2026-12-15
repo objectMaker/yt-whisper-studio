@@ -6,6 +6,7 @@ mod net;
 mod settings;
 mod tasks;
 mod tools;
+mod vad;
 
 use std::path::Path;
 use tauri::{Emitter, Manager};

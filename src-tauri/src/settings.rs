@@ -23,15 +23,30 @@ pub struct Settings {
     /// 推理设备：auto / cpu / gpu
     #[serde(default = "default_compute")]
     pub compute: String,
-    /// 启用 whisper.cpp 原生 Silero VAD 静音裁剪，防止片头配乐/静音段产生幻觉
+    /// 启用 VAD 静音裁剪，防止片头配乐/静音段产生幻觉
     #[serde(default = "default_true")]
     pub vad_enabled: bool,
-    /// Silero VAD 语音判定阈值（默认 0.45，兼顾影视轻气声与防静音幻觉）
+    /// VAD 后端模式："pyannote_cut_merge" (WhisperX 17.7MB Pyannote + Max-Gap 切块) | "silero" | "off"
+    #[serde(default = "default_vad_mode")]
+    pub vad_mode: String,
+    /// Silero VAD 回退语音判定阈值（默认 0.25，兼顾影视轻气声与防静音幻觉）
     #[serde(default = "default_vad_threshold")]
     pub vad_threshold: f32,
     /// whisper.cpp --max-context 上限（64 抑制长上下文复读雪崩；-1 全量，0 禁用上下文）
     #[serde(default = "default_max_context")]
     pub max_context: i32,
+}
+
+impl Settings {
+    pub fn effective_vad_mode(&self) -> &str {
+        if !self.vad_enabled || self.vad_mode.eq_ignore_ascii_case("off") {
+            "off"
+        } else if self.vad_mode.eq_ignore_ascii_case("silero") {
+            "silero"
+        } else {
+            "pyannote_cut_merge"
+        }
+    }
 }
 
 fn default_compute() -> String {
@@ -46,8 +61,12 @@ fn default_true() -> bool {
     true
 }
 
+fn default_vad_mode() -> String {
+    "pyannote_cut_merge".into()
+}
+
 fn default_vad_threshold() -> f32 {
-    0.45
+    0.25
 }
 
 fn default_max_context() -> i32 {
@@ -76,6 +95,7 @@ impl Default for Settings {
             auto_download_model: true,
             compute: default_compute(),
             vad_enabled: true,
+            vad_mode: default_vad_mode(),
             vad_threshold: default_vad_threshold(),
             max_context: default_max_context(),
         }

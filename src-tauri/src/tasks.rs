@@ -734,7 +734,7 @@ fn build_whisper_args(
             }
             if caps.vad_speech_pad_ms {
                 args.push("--vad-speech-pad-ms".into());
-                args.push("150".into());
+                args.push("300".into());
             }
             if caps.vad_max_speech_duration_s {
                 args.push("--vad-max-speech-duration-s".into());
@@ -745,6 +745,48 @@ fn build_whisper_args(
     if max_context >= 0 && caps.max_context {
         args.push("--max-context".into());
         args.push(max_context.to_string());
+    }
+    args
+}
+
+fn build_whisper_batch_args(
+    short_model: &Path,
+    short_chunks: &[PathBuf],
+    language: &str,
+    cpu_only: bool,
+    word_timestamps: bool,
+    caps: &tools::WhisperCaps,
+    max_context: i32,
+) -> Vec<String> {
+    let mut args = vec![
+        "-m".to_string(),
+        short_model.to_string_lossy().to_string(),
+        "-osrt".to_string(),
+    ];
+    if word_timestamps {
+        args.push("-ojf".to_string());
+    }
+    args.extend([
+        "-pp".to_string(),
+        "-t".to_string(),
+        std::thread::available_parallelism()
+            .map(|v| v.get().min(16))
+            .unwrap_or(4)
+            .to_string(),
+    ]);
+    if cpu_only {
+        args.push("-ng".into());
+    }
+    if !language.is_empty() && language != "auto" {
+        args.push("-l".into());
+        args.push(language.to_string());
+    }
+    if max_context >= 0 && caps.max_context {
+        args.push("--max-context".into());
+        args.push(max_context.to_string());
+    }
+    for chunk in short_chunks {
+        args.push(chunk.to_string_lossy().to_string());
     }
     args
 }
@@ -813,18 +855,140 @@ async fn run_whisper(
     let short_prefix = to_short_path(&prefix);
     let of = short_prefix.to_string_lossy().to_string();
     let caps = tools::probe_whisper_capabilities(&short_whisper);
+    let mc_active = settings.max_context >= 0 && caps.max_context;
+
+    if settings.effective_vad_mode() == "pyannote_cut_merge" {
+        if let (Some((distro, py_bin)), Some((vad_script, vad_model_bin))) = (
+            crate::vad::discover_wsl_diarize_python(),
+            crate::vad::resolve_pyannote_vad_assets(app),
+        ) {
+            patch(app, task_id, |t| {
+                push_log(
+                    t,
+                    &format!("WhisperX Pyannote VAD: 正在用 WSL2 ({distro}) 执行 Max-Gap Cut & Merge…"),
+                );
+            });
+            let chunks_dir = wav.with_file_name("vad_chunks");
+            match crate::vad::run_pyannote_vad(
+                &distro,
+                &py_bin,
+                &vad_script,
+                &vad_model_bin,
+                wav,
+                &chunks_dir,
+            )
+            .await
+            {
+                Ok(vad_res) => {
+                    let out_srt = prefix.with_extension("srt");
+                    let out_json = prefix.with_extension("json");
+                    if vad_res.chunks.is_empty() {
+                        std::fs::write(&out_srt, "").map_err(|e| e.to_string())?;
+                        if word_timestamps {
+                            std::fs::write(&out_json, r#"{"transcription":[]}"#)
+                                .map_err(|e| e.to_string())?;
+                        }
+                        patch(app, task_id, |t| {
+                            push_log(t, "WhisperX Pyannote VAD: 未检测到有效人声，已输出空字幕避免静音幻觉");
+                        });
+                        return Ok(WhisperOutput {
+                            srt_path: out_srt,
+                            json_path: if word_timestamps { Some(out_json) } else { None },
+                        });
+                    }
+                    let total_chunks = vad_res.chunks.len();
+                    let short_chunks: Vec<PathBuf> = vad_res
+                        .chunks
+                        .iter()
+                        .map(|c| to_short_path(&c.wav_path))
+                        .collect();
+                    patch(app, task_id, |t| {
+                        push_log(
+                            t,
+                            &format!(
+                                "ASR 参数: VAD=pyannote_cut_merge ({} 块, 音频 {:.1}s), max_context={}",
+                                total_chunks,
+                                vad_res.audio_duration_ms as f64 / 1000.0,
+                                if mc_active {
+                                    settings.max_context.to_string()
+                                } else {
+                                    "default(-1)".to_string()
+                                }
+                            ),
+                        );
+                    });
+                    let batch_args = build_whisper_batch_args(
+                        &short_model,
+                        &short_chunks,
+                        language,
+                        cpu_only,
+                        word_timestamps,
+                        &caps,
+                        settings.max_context,
+                    );
+                    let mut done_chunks = 0usize;
+                    let code = run_process(app, task_id, &short_whisper, &batch_args, |line| {
+                        if line.contains("main: processing '") {
+                            done_chunks = (done_chunks + 1).min(total_chunks);
+                            let pct = (done_chunks.saturating_sub(1) as f64 / total_chunks.max(1) as f64) * 100.0;
+                            let overall = base_progress + span * pct / 100.0;
+                            patch(app, task_id, |t| {
+                                t.progress = overall.min(99.0);
+                                t.message = format!("Whisper 批量转写 {done_chunks}/{total_chunks} 块");
+                            });
+                        } else if line.contains("error") || line.contains("failed") {
+                            patch(app, task_id, |t| push_log(t, line));
+                        }
+                    })
+                    .await?;
+                    if code != 0 {
+                        return Err(format!("whisper.cpp 批量转录失败（退出码 {code}）"));
+                    }
+                    let cue_count = crate::vad::stitch_chunk_srts(&vad_res.chunks, &out_srt)?;
+                    let actual_json = if word_timestamps {
+                        let _ = crate::vad::stitch_chunk_jsons(&vad_res.chunks, &out_json)?;
+                        Some(out_json)
+                    } else {
+                        None
+                    };
+                    patch(app, task_id, |t| {
+                        push_log(
+                            t,
+                            &format!("WhisperX Cut & Merge 时间轴拼接完成: {total_chunks} 块 -> {cue_count} 条字幕"),
+                        );
+                    });
+                    return Ok(WhisperOutput {
+                        srt_path: out_srt,
+                        json_path: actual_json,
+                    });
+                }
+                Err(e) => {
+                    patch(app, task_id, |t| {
+                        push_log(t, &format!("Pyannote VAD 运行失败，自动降级 Silero VAD: {e}"));
+                    });
+                }
+            }
+        } else {
+            patch(app, task_id, |t| {
+                push_log(
+                    t,
+                    "未检测到 WSL2 pyannote VAD 运行时或模型，自动降级 Silero VAD",
+                );
+            });
+        }
+    }
+
     let vad_model = resolve_vad_for_whisper(app, task_id, settings, &caps).await;
     let short_vad = vad_model.as_deref().map(to_short_path);
     let vad_active = short_vad.is_some();
-    let mc_active = settings.max_context >= 0 && caps.max_context;
     patch(app, task_id, |t| {
         push_log(
             t,
             &format!(
                 "ASR 参数: VAD={} (thr={:.2}, pad={}, max_speech={}), max_context={}",
-                if vad_active { "on" } else { "off" },
+                if vad_active { "silero" } else { "off" },
                 settings.vad_threshold,
-                if vad_active && caps.vad_speech_pad_ms { "150ms" } else { "default" },
+                if vad_active && caps.vad_speech_pad_ms { "300ms" } else { "default" },
                 if vad_active && caps.vad_max_speech_duration_s { "28s" } else { "default" },
                 if mc_active {
                     settings.max_context.to_string()
@@ -1752,12 +1916,12 @@ mod tests {
             Some(Path::new("silero.bin")),
             &caps,
             true,
-            0.45,
+            0.25,
             64,
         );
         assert!(args.windows(2).any(|w| w == ["--vad-model", "silero.bin"]));
-        assert!(args.windows(2).any(|w| w == ["--vad-threshold", "0.45"]));
-        assert!(args.windows(2).any(|w| w == ["--vad-speech-pad-ms", "150"]));
+        assert!(args.windows(2).any(|w| w == ["--vad-threshold", "0.25"]));
+        assert!(args.windows(2).any(|w| w == ["--vad-speech-pad-ms", "300"]));
         assert!(args
             .windows(2)
             .any(|w| w == ["--vad-max-speech-duration-s", "28"]));
@@ -1774,11 +1938,24 @@ mod tests {
             Some(Path::new("silero.bin")),
             &caps,
             false,
-            0.45,
+            0.25,
             -1,
         );
         assert!(!no_vad.contains(&"--vad".to_string()));
         assert!(!no_vad.contains(&"--max-context".to_string()));
+
+        let batch = build_whisper_batch_args(
+            Path::new("model.bin"),
+            &[PathBuf::from("c0.wav"), PathBuf::from("c1.wav")],
+            "en",
+            false,
+            true,
+            &caps,
+            64,
+        );
+        assert!(!batch.contains(&"--vad".to_string()));
+        assert!(!batch.contains(&"-of".to_string()));
+        assert!(batch.ends_with(&["c0.wav".to_string(), "c1.wav".to_string()]));
     }
 
     #[test]
