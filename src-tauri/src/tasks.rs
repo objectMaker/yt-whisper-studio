@@ -138,6 +138,10 @@ pub struct TranscribeOptions {
     pub language: Option<String>,
     #[serde(default, alias = "word_timestamps")]
     pub word_timestamps: Option<bool>,
+    #[serde(default, alias = "max_context")]
+    pub max_context: Option<i32>,
+    #[serde(default, alias = "open_folder")]
+    pub open_folder: Option<bool>,
 }
 
 fn now_ms() -> u64 {
@@ -336,6 +340,8 @@ pub fn retry(app: &AppHandle, id: &str) -> Result<(), String> {
             model: task.model.clone(),
             language: None,
             word_timestamps: Some(task.word_timestamps),
+            max_context: None,
+            open_folder: None,
         };
         reset_for_retry(app, id);
         tauri::async_runtime::spawn(async move {
@@ -1368,7 +1374,7 @@ async fn do_transcribe(
         87.0,
         backend == "cpu",
         opts.word_timestamps.unwrap_or(true),
-        settings.max_context,
+        opts.max_context.unwrap_or(settings.max_context),
     )
     .await?;
     let transcribe_secs = transcribe_clock.elapsed().as_secs_f64();
@@ -1402,7 +1408,7 @@ async fn do_transcribe(
         t.message = "转录完成".into();
         push_log(t, &format!("字幕已生成: {}", final_srt.display()));
     });
-    if settings.open_folder {
+    if opts.open_folder.unwrap_or(settings.open_folder) {
         if let Some(dir) = input.parent() {
             let mut clean = dir.to_string_lossy().to_string().replace('/', "\\");
             while clean.ends_with('\\') && clean.len() > 3 {

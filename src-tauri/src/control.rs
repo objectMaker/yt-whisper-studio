@@ -122,6 +122,8 @@ fn handle(mut request: Request, app: &AppHandle) {
             model: body.model,
             language: body.language,
             word_timestamps: body.word_timestamps,
+            max_context: body.max_context,
+            open_folder: body.open_folder,
         };
         match tasks::start_transcribe(app.clone(), body.paths, options) {
             Ok(created) if !created.is_empty() => {
@@ -231,6 +233,10 @@ struct TranscribeReq {
     language: Option<String>,
     #[serde(default, alias = "wordTimestamps")]
     word_timestamps: Option<bool>,
+    #[serde(default, alias = "maxContext")]
+    max_context: Option<i32>,
+    #[serde(default, alias = "openFolder")]
+    open_folder: Option<bool>,
 }
 
 fn is_youtube_url(url: &str) -> bool {
