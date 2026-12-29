@@ -714,10 +714,16 @@ fn build_whisper_args(
         output_prefix.to_string(),
         "-pp".to_string(),
         "-t".to_string(),
-        std::thread::available_parallelism()
-            .map(|v| v.get().min(16))
-            .unwrap_or(4)
-            .to_string(),
+        if cpu_only {
+            // Cap CPU threads to avoid P/E-core barrier thrashing on hybrid CPUs (e.g. i5-13600KF 6P+8E)
+            std::thread::available_parallelism()
+                .map(|v| v.get().min(6))
+                .unwrap_or(4)
+                .to_string()
+        } else {
+            // GPU (CUDA / Vulkan) only needs a small host thread pool
+            "4".to_string()
+        },
     ]);
     if cpu_only {
         args.push("-ng".into());
