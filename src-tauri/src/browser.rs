@@ -1,9 +1,36 @@
 use crate::cookies::{self, Cookie};
 use serde::{Deserialize, Serialize};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewBuilder, WebviewUrl, Window};
 
 const LABEL: &str = "yt-browser";
 const HOME: &str = "https://www.youtube.com/";
+const COOKIE_CACHE_TTL: Duration = Duration::from_secs(3);
+
+/// (读取时间, cookie 数量, 是否含登录态 cookie)
+static COOKIE_CACHE: LazyLock<Mutex<Option<(Instant, usize, bool)>>> =
+    LazyLock::new(|| Mutex::new(None));
+/// 单飞锁：并发轮询时只触发一次 WebView2 Cookie 读取，避免压垮 UI 线程。
+static COOKIE_PROBE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+#[derive(Clone, Copy, Debug)]
+pub struct BrowserCookieStatus {
+    pub webview_exists: bool,
+    pub cookie_count: usize,
+    pub logged_in: bool,
+    pub cookies_ready: bool,
+}
+
+fn has_login_cookie(list: &[Cookie]) -> bool {
+    list.iter()
+        .any(|c| matches!(c.name.as_str(), "SID" | "SAPISID" | "__Secure-3PSID"))
+}
+
+fn update_cookie_cache(count: usize, logged_in: bool) {
+    *COOKIE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((Instant::now(), count, logged_in));
+}
 
 #[derive(Deserialize, Clone, Copy)]
 #[serde(rename_all = "camelCase")]
@@ -52,7 +79,7 @@ fn place(window: &Window, wv: &tauri::Webview, bounds: Bounds) {
 #[tauri::command]
 pub async fn browser_show(window: Window, app: AppHandle, bounds: Bounds) -> Result<(), String> {
     let state = app.state::<crate::tasks::AppState>();
-    let _guard = state.browser_lock.lock().unwrap();
+    let _guard = state.browser_lock.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(wv) = find(&window) {
         place(&window, &wv, bounds);
         let _ = wv.show();
@@ -134,17 +161,17 @@ pub async fn browser_url(window: Window) -> Result<Option<String>, String> {
 }
 
 #[tauri::command]
-pub async fn extract_youtube_cookies(window: Window) -> Result<CookieSummary, String> {
+pub async fn extract_youtube_cookies(window: Window, app: AppHandle) -> Result<CookieSummary, String> {
     let wv = find(&window)
         .ok_or_else(|| "请先打开「YouTube 浏览器」并登录账号".to_string())?;
     let list: Vec<Cookie> = cookies::read_youtube_cookies(&wv)?;
-    if cfg!(debug_assertions) {
-        let p = std::env::temp_dir().join("ytw-cookies-debug.txt");
-        let _ = std::fs::write(&p, cookies::to_netscape(&list));
+    if std::env::var("YTW_DEBUG_COOKIES").as_deref() == Ok("1") {
+        let dir = crate::tools::app_tmp_dir(&app);
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("ytw-cookies-debug.txt"), cookies::to_netscape(&list));
     }
-    let logged_in = list
-        .iter()
-        .any(|c| matches!(c.name.as_str(), "SID" | "SAPISID" | "__Secure-3PSID"));
+    let logged_in = has_login_cookie(&list);
+    update_cookie_cache(list.len(), logged_in);
     Ok(CookieSummary {
         count: list.len(),
         logged_in,
@@ -157,16 +184,65 @@ pub async fn extract_youtube_cookies(window: Window) -> Result<CookieSummary, St
 // ---------------------------------------------------------------------------
 
 /// 内置浏览器 webview 是否已创建（冷启动时为 false）。
+#[allow(dead_code)]
 pub fn is_ready(app: &tauri::AppHandle) -> bool {
     app.get_webview(LABEL).is_some()
 }
 
+/// 读取内置浏览器 Cookie 状态（3s TTL 缓存 + 单飞锁，防止轮询打爆 WebView2 UI 线程）。
+/// `cookies_ready` 为 `webview_exists && cookie_count > 0`。
+pub fn cookie_status(app: &tauri::AppHandle) -> BrowserCookieStatus {
+    let Some(wv) = app.get_webview(LABEL) else {
+        *COOKIE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return BrowserCookieStatus {
+            webview_exists: false,
+            cookie_count: 0,
+            logged_in: false,
+            cookies_ready: false,
+        };
+    };
+
+    if let Some((at, count, logged_in)) = *COOKIE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) {
+        if at.elapsed() < COOKIE_CACHE_TTL {
+            return BrowserCookieStatus {
+                webview_exists: true,
+                cookie_count: count,
+                logged_in,
+                cookies_ready: count > 0,
+            };
+        }
+    }
+
+    let _probe_guard = COOKIE_PROBE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // Double-check cache after waiting on probe lock
+    if let Some((at, count, logged_in)) = *COOKIE_CACHE.lock().unwrap_or_else(|e| e.into_inner()) {
+        if at.elapsed() < COOKIE_CACHE_TTL {
+            return BrowserCookieStatus {
+                webview_exists: true,
+                cookie_count: count,
+                logged_in,
+                cookies_ready: count > 0,
+            };
+        }
+    }
+
+    let (count, logged_in) = match cookies::read_youtube_cookies(&wv) {
+        Ok(list) => (list.len(), has_login_cookie(&list)),
+        Err(_) => (0, false),
+    };
+    update_cookie_cache(count, logged_in);
+    BrowserCookieStatus {
+        webview_exists: true,
+        cookie_count: count,
+        logged_in,
+        cookies_ready: count > 0,
+    }
+}
+
 /// 当前可读到的 YouTube Cookie 数量，用于健康检查展示。
+#[allow(dead_code)]
 pub fn cookie_count(app: &tauri::AppHandle) -> usize {
-    app.get_webview(LABEL)
-        .and_then(|wv| cookies::read_youtube_cookies(&wv).ok())
-        .map(|list| list.len())
-        .unwrap_or(0)
+    cookie_status(app).cookie_count
 }
 
 /// 冷启动时在主线程静默创建一个隐藏 webview，让 Cookie 会话开始加载。
@@ -190,7 +266,7 @@ fn ensure_hidden_inner(app: &tauri::AppHandle) -> Result<bool, String> {
         return Ok(false);
     }
     let state = app.state::<crate::tasks::AppState>();
-    let _guard = state.browser_lock.lock().unwrap();
+    let _guard = state.browser_lock.lock().unwrap_or_else(|e| e.into_inner());
     if find(&window).is_some() {
         return Ok(false);
     }

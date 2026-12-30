@@ -1,9 +1,11 @@
 use futures_util::StreamExt;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::AsyncWriteExt;
 
@@ -78,10 +80,54 @@ pub struct AssetProgress {
     pub message: String,
 }
 
+static DATA_DIR_OVERRIDE: LazyLock<Mutex<Option<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+/// 设置运行期数据目录覆写（来自 settings.data_dir；YTW_DATA_DIR 环境变量优先级更高）。
+pub fn set_data_dir_override(dir: &str) {
+    let trimmed = dir.trim();
+    let val = if trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
+    };
+    *DATA_DIR_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = val;
+}
+
 pub fn app_data_dir(app: &AppHandle) -> PathBuf {
+    if let Ok(env_dir) = std::env::var("YTW_DATA_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Some(override_dir) = DATA_DIR_OVERRIDE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return override_dir;
+    }
     app.path()
         .app_data_dir()
         .unwrap_or_else(|_| PathBuf::from("."))
+}
+
+/// 应用临时目录：优先 `<output_dir>/_tmp/`，否则 `<data_dir>/_tmp/`，避免落盘 C: %TEMP%。
+pub fn app_tmp_dir(app: &AppHandle) -> PathBuf {
+    let output_dir = app
+        .state::<crate::tasks::AppState>()
+        .settings
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .output_dir
+        .clone();
+    let trimmed = output_dir.trim();
+    if !trimmed.is_empty() {
+        PathBuf::from(trimmed).join("_tmp")
+    } else {
+        app_data_dir(app).join("_tmp")
+    }
 }
 
 pub fn bin_dir(app: &AppHandle) -> PathBuf {
@@ -110,13 +156,42 @@ pub struct WhisperCaps {
     pub max_context: bool,
 }
 
+static WHISPER_CAPS_CACHE: LazyLock<Mutex<HashMap<(PathBuf, Option<SystemTime>), WhisperCaps>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 pub fn parse_whisper_capabilities(help_text: &str) -> WhisperCaps {
     WhisperCaps {
         max_context: help_text.contains("--max-context"),
     }
 }
 
-pub fn probe_whisper_capabilities(whisper: &Path) -> WhisperCaps {
+fn probe_whisper_capabilities_with_cache<F>(
+    cache: &Mutex<HashMap<(PathBuf, Option<SystemTime>), WhisperCaps>>,
+    whisper: &Path,
+    mtime: Option<SystemTime>,
+    probe_fn: F,
+) -> WhisperCaps
+where
+    F: FnOnce(&Path) -> WhisperCaps,
+{
+    let key = (whisper.to_path_buf(), mtime);
+    if let Some(caps) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return caps;
+    }
+    let caps = probe_fn(whisper);
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, caps.clone());
+    caps
+}
+
+fn probe_whisper_capabilities_uncached(whisper: &Path) -> WhisperCaps {
     let mut cmd = Command::new(whisper);
     cmd.arg("--help")
         .stdout(Stdio::piped())
@@ -130,6 +205,16 @@ pub fn probe_whisper_capabilities(whisper: &Path) -> WhisperCaps {
     text.push('\n');
     text.push_str(&String::from_utf8_lossy(&out.stderr));
     parse_whisper_capabilities(&text)
+}
+
+pub fn probe_whisper_capabilities(whisper: &Path) -> WhisperCaps {
+    let mtime = fs::metadata(whisper).ok().and_then(|m| m.modified().ok());
+    probe_whisper_capabilities_with_cache(
+        &WHISPER_CAPS_CACHE,
+        whisper,
+        mtime,
+        probe_whisper_capabilities_uncached,
+    )
 }
 
 pub fn model_path(app: &AppHandle, id: &str) -> Option<PathBuf> {
@@ -247,6 +332,40 @@ pub fn status(app: &AppHandle) -> ToolchainStatus {
         models_dir: models_dir(app).to_string_lossy().to_string(),
         ready,
     }
+}
+
+/// 读取缓存的工具链状态；未命中时同步探测并写入缓存。
+pub fn cached_status(app: &AppHandle) -> ToolchainStatus {
+    let state = app.state::<crate::tasks::AppState>();
+    if let Some(cached) = state
+        .toolchain_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+    {
+        return cached;
+    }
+    refresh_status(app)
+}
+
+/// 强制重新探测工具链状态并更新缓存。
+pub fn refresh_status(app: &AppHandle) -> ToolchainStatus {
+    let fresh = status(app);
+    let state = app.state::<crate::tasks::AppState>();
+    *state
+        .toolchain_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(fresh.clone());
+    fresh
+}
+
+/// 使工具链状态缓存失效（安装/删除工具或模型后调用）。
+pub fn invalidate_status(app: &AppHandle) {
+    let state = app.state::<crate::tasks::AppState>();
+    *state
+        .toolchain_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 fn asset_cancel_key(kind: &str, id: &str) -> String {
@@ -633,5 +752,37 @@ mod tests {
 
         let legacy = "  -t N,      --threads N            [4      ] number of threads\n";
         assert_eq!(parse_whisper_capabilities(legacy), WhisperCaps { max_context: false });
+    }
+
+    #[test]
+    fn whisper_capabilities_cache_hits_and_invalidates_on_mtime() {
+        let cache = Mutex::new(HashMap::new());
+        let p = PathBuf::from("whisper-cli.exe");
+        let t1 = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let t2 = SystemTime::UNIX_EPOCH + Duration::from_secs(200);
+        let mut calls = 0usize;
+
+        let c1 = probe_whisper_capabilities_with_cache(&cache, &p, Some(t1), |_| {
+            calls += 1;
+            WhisperCaps { max_context: true }
+        });
+        assert_eq!(c1, WhisperCaps { max_context: true });
+        assert_eq!(calls, 1);
+
+        // Same path + mtime -> cache hit
+        let c2 = probe_whisper_capabilities_with_cache(&cache, &p, Some(t1), |_| {
+            calls += 1;
+            WhisperCaps { max_context: false }
+        });
+        assert_eq!(c2, WhisperCaps { max_context: true });
+        assert_eq!(calls, 1);
+
+        // Different mtime -> re-probes
+        let c3 = probe_whisper_capabilities_with_cache(&cache, &p, Some(t2), |_| {
+            calls += 1;
+            WhisperCaps { max_context: false }
+        });
+        assert_eq!(c3, WhisperCaps { max_context: false });
+        assert_eq!(calls, 2);
     }
 }

@@ -23,6 +23,9 @@ pub struct Settings {
     /// 推理设备：auto / cpu / gpu
     #[serde(default = "default_compute")]
     pub compute: String,
+    /// 可选：工具链与模型目录覆写（优先使用 YTW_DATA_DIR 环境变量），留空使用默认目录
+    #[serde(default)]
+    pub data_dir: String,
     /// whisper.cpp --max-context 上限（64 抑制长上下文复读雪崩；-1 关闭限制）
     #[serde(default = "default_max_context")]
     pub max_context: i32,
@@ -46,14 +49,9 @@ fn default_max_context() -> i32 {
 
 impl Default for Settings {
     fn default() -> Self {
-        let output_dir = dirs::video_dir()
-            .or_else(|| dirs::home_dir().map(|h| h.join("Videos")))
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("YT-Whisper")
-            .to_string_lossy()
-            .to_string();
         Self {
-            output_dir,
+            // 不再默认落盘到 C: (%USERPROFILE%\Videos)，要求用户显式选择输出目录
+            output_dir: String::new(),
             quality: "720".into(),
             extract_mp3: true,
             transcribe: true,
@@ -65,6 +63,7 @@ impl Default for Settings {
             cookies_file: String::new(),
             auto_download_model: true,
             compute: default_compute(),
+            data_dir: String::new(),
             max_context: default_max_context(),
         }
     }

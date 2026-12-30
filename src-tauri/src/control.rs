@@ -6,8 +6,10 @@
 //! - Host 必须是回环地址，防止 DNS Rebinding；
 //! - 不修改任何原有业务逻辑，只调用 tasks / browser 已有函数。
 
+use std::collections::VecDeque;
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::thread;
 
 use serde::de::DeserializeOwned;
@@ -20,6 +22,10 @@ use crate::tasks::{self, AppState, DownloadOptions, TranscribeOptions};
 
 const DEFAULT_PORT: u16 = 4517;
 const MAX_BODY_BYTES: u64 = 1024 * 1024;
+const CONTROL_WORKERS: usize = 6;
+const MAX_QUEUE_LEN: usize = 64;
+
+static CACHED_TOKEN: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
 
 pub fn start(app: AppHandle) {
     thread::spawn(move || {
@@ -35,10 +41,45 @@ pub fn start(app: AppHandle) {
                 return;
             }
         };
-        println!("[control] 本地控制 API 已启动: http://{}", addr);
+        println!("[control] 本地控制 API 已启动: http://{} ({} workers)", addr, CONTROL_WORKERS);
+
+        let queue = Arc::new((Mutex::new(VecDeque::<Request>::new()), Condvar::new()));
+        for i in 0..CONTROL_WORKERS {
+            let q = Arc::clone(&queue);
+            let app_w = app.clone();
+            let _ = thread::Builder::new()
+                .name(format!("ytw-ctrl-{i}"))
+                .spawn(move || loop {
+                    let req = {
+                        let (lock, cvar) = &*q;
+                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while guard.is_empty() {
+                            guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                        }
+                        guard.pop_front()
+                    };
+                    if let Some(request) = req {
+                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            handle(request, &app_w);
+                        }));
+                        if res.is_err() {
+                            eprintln!("[control] worker-{i} panic while handling request");
+                        }
+                    }
+                });
+        }
 
         for request in server.incoming_requests() {
-            handle(request, &app);
+            let (lock, cvar) = &*queue;
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= MAX_QUEUE_LEN {
+                drop(guard);
+                respond_error(request, 503, "control server busy");
+                continue;
+            }
+            guard.push_back(request);
+            drop(guard);
+            cvar.notify_one();
         }
     });
 }
@@ -55,20 +96,40 @@ fn handle(mut request: Request, app: &AppHandle) {
 
     let method = request.method().clone();
     let url = request.url().to_string();
-    let path = url.split('?').next().unwrap_or(&url).to_string();
+    let (path_str, query_str) = match url.split_once('?') {
+        Some((p, q)) => (p, q),
+        None => (url.as_str(), ""),
+    };
+    let path = path_str.to_string();
 
     if method == Method::Get && path == "/health" {
-        respond_ok(request, health_payload(app));
+        let force_refresh = query_has_param(query_str, "refresh", "1");
+        respond_ok(request, health_payload(app, force_refresh));
+        return;
+    }
+
+    if method == Method::Post && path == "/whisper/unload" {
+        let force = query_has_param(query_str, "force", "1");
+        if force {
+            crate::whisper_server::stop_sync();
+            respond_ok(request, json!({ "unloaded": true, "busy": false }));
+        } else if crate::whisper_server::stop_if_idle_now() {
+            respond_ok(request, json!({ "unloaded": true, "busy": false }));
+        } else {
+            respond_ok(request, json!({ "unloaded": false, "busy": true }));
+        }
         return;
     }
 
     if method == Method::Get && path == "/browser/status" {
-        let ready = crate::browser::is_ready(app);
+        let st = crate::browser::cookie_status(app);
         respond_ok(
             request,
             json!({
-                "cookiesReady": ready,
-                "cookieCount": if ready { crate::browser::cookie_count(app) } else { 0 }
+                "webviewExists": st.webview_exists,
+                "cookiesReady": st.cookies_ready,
+                "cookieCount": st.cookie_count,
+                "loggedIn": st.logged_in
             }),
         );
         return;
@@ -76,14 +137,33 @@ fn handle(mut request: Request, app: &AppHandle) {
 
     if method == Method::Post && path == "/browser/ensure" {
         match crate::browser::ensure_hidden(app) {
-            Ok(created) => respond_ok(
-                request,
-                json!({
-                    "created": created,
-                    "cookiesReady": crate::browser::is_ready(app),
-                    "cookieCount": crate::browser::cookie_count(app)
-                }),
-            ),
+            Ok(created) => {
+                if created {
+                    // 新建隐藏 webview 后立即返回，不同步阻塞等待 cookie 读取
+                    respond_ok(
+                        request,
+                        json!({
+                            "created": true,
+                            "webviewExists": true,
+                            "cookiesReady": false,
+                            "cookieCount": 0,
+                            "loggedIn": false
+                        }),
+                    );
+                } else {
+                    let st = crate::browser::cookie_status(app);
+                    respond_ok(
+                        request,
+                        json!({
+                            "created": false,
+                            "webviewExists": st.webview_exists,
+                            "cookiesReady": st.cookies_ready,
+                            "cookieCount": st.cookie_count,
+                            "loggedIn": st.logged_in
+                        }),
+                    );
+                }
+            }
             Err(e) => respond_error(request, 500, &e),
         }
         return;
@@ -142,7 +222,7 @@ fn handle(mut request: Request, app: &AppHandle) {
     if method == Method::Get && path == "/tasks" {
         let state = app.state::<AppState>();
         let mut list: Vec<Value> = {
-            let map = state.tasks.lock().unwrap();
+            let map = state.tasks.lock().unwrap_or_else(|e| e.into_inner());
             map.values().cloned().map(|t| task_json(&t)).collect()
         };
         list.sort_by_key(|v| {
@@ -158,7 +238,7 @@ fn handle(mut request: Request, app: &AppHandle) {
         let id = path.trim_start_matches("/tasks/");
         let state = app.state::<AppState>();
         let found = {
-            let map = state.tasks.lock().unwrap();
+            let map = state.tasks.lock().unwrap_or_else(|e| e.into_inner());
             map.get(id).cloned()
         };
         match found {
@@ -174,31 +254,55 @@ fn handle(mut request: Request, app: &AppHandle) {
             .trim_end_matches("/cancel")
             .trim_end_matches('/')
             .to_string();
-        tasks::cancel(app, &id);
-        respond_ok(request, json!({ "canceled": true }));
+        let exists = {
+            let state = app.state::<AppState>();
+            let map = state.tasks.lock().unwrap_or_else(|e| e.into_inner());
+            map.contains_key(&id)
+        };
+        if exists {
+            tasks::cancel(app, &id);
+            respond_ok(request, json!({ "canceled": true, "found": true }));
+        } else {
+            respond_ok(request, json!({ "canceled": false, "found": false }));
+        }
         return;
     }
 
     respond_error(request, 404, "not found");
 }
 
-fn health_payload(app: &AppHandle) -> Value {
+fn query_has_param(query: &str, key: &str, expected: &str) -> bool {
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .any(|(k, v)| k == key && v == expected)
+}
+
+fn health_payload(app: &AppHandle, force_refresh: bool) -> Value {
     let state = app.state::<AppState>();
-    let settings = state.settings.lock().unwrap().clone();
-    let task_count = state.tasks.lock().unwrap().len();
-    let ready = crate::browser::is_ready(app);
+    let settings = state.settings.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let task_count = state.tasks.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let cookie_st = crate::browser::cookie_status(app);
+    let toolchain = if force_refresh {
+        crate::tools::refresh_status(app)
+    } else {
+        crate::tools::cached_status(app)
+    };
 
     json!({
         "ok": true,
-        "toolchain": crate::tools::status(app),
+        "toolchain": toolchain,
         "settings": {
             "outputDir": settings.output_dir,
             "language": settings.language,
             "model": settings.model
         },
         "taskCount": task_count,
-        "cookiesReady": ready,
-        "cookieCount": if ready { crate::browser::cookie_count(app) } else { 0 }
+        "webviewExists": cookie_st.webview_exists,
+        "cookiesReady": cookie_st.cookies_ready,
+        "cookieCount": cookie_st.cookie_count,
+        "loggedIn": cookie_st.logged_in,
+        "whisperServer": crate::whisper_server::status_json()
     })
 }
 
@@ -270,11 +374,23 @@ fn host_allowed(request: &Request) -> bool {
 }
 
 fn token_valid(request: &Request) -> bool {
-    let expected = load_or_create_token();
-    match header_value(request, "X-Control-Token") {
-        Some(actual) => constant_time_eq(actual.as_bytes(), expected.as_bytes()),
-        None => false,
+    let Some(actual) = header_value(request, "X-Control-Token") else {
+        return false;
+    };
+    let cached = {
+        let mut guard = CACHED_TOKEN.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
+            *guard = Some(load_or_create_token());
+        }
+        guard.clone().unwrap_or_default()
+    };
+    if constant_time_eq(actual.as_bytes(), cached.as_bytes()) {
+        return true;
     }
+    // 未命中缓存时回源重读磁盘，兼容外部 token 轮换场景
+    let fresh = load_or_create_token();
+    *CACHED_TOKEN.lock().unwrap_or_else(|e| e.into_inner()) = Some(fresh.clone());
+    constant_time_eq(actual.as_bytes(), fresh.as_bytes())
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

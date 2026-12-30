@@ -1,4 +1,6 @@
 use std::process::Command;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -6,8 +8,24 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// 读取 Windows 系统代理（IE/Edge 设置），让下载与 yt-dlp 与浏览器走同一条线路。
+const PROXY_CACHE_TTL: Duration = Duration::from_secs(30);
+static PROXY_CACHE: LazyLock<Mutex<Option<(Instant, Option<String>)>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+/// 读取 Windows 系统代理（IE/Edge 设置），带 30s 短期缓存，避免每次下载/请求都起 reg 子进程。
 pub fn system_proxy() -> Option<String> {
+    if let Some((at, ref cached)) = *PROXY_CACHE.lock().unwrap_or_else(|e| e.into_inner()) {
+        if at.elapsed() < PROXY_CACHE_TTL {
+            return cached.clone();
+        }
+    }
+    let result = query_system_proxy();
+    *PROXY_CACHE.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((Instant::now(), result.clone()));
+    result
+}
+
+fn query_system_proxy() -> Option<String> {
     #[cfg(windows)]
     {
         let mut cmd = Command::new("reg");
