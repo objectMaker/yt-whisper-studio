@@ -378,6 +378,7 @@ export default function BrowserPage({
                   { value: "base.en", label: "base.en (轻量)" },
                   { value: "small", label: "small" },
                   { value: "medium", label: "medium" },
+                  { value: "large-v3-turbo", label: "large-v3-turbo (推荐主力/高准度)" },
                   { value: "large-v3", label: "large-v3 (备选)" },
                 ]}
               />

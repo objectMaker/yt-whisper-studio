@@ -284,6 +284,15 @@ async fn ensure_server_ready(
         .await
         .unwrap_or_default();
     if key.max_context >= 0 && !server_caps.max_context {
+        tasks::patch(app, task_id, |t| {
+            tasks::push_log(
+                t,
+                &format!(
+                    "whisper-server 不支持 --max-context（请求 max_context={}），已回退 whisper-cli.exe",
+                    key.max_context
+                ),
+            );
+        });
         return Ok(None);
     }
 
