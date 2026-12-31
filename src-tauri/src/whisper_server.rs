@@ -278,11 +278,14 @@ async fn ensure_server_ready(
 
     ensure_idle_watcher();
 
-    // 2. 探测 server 是否支持 --max-context（避免老版本遇到未知参数启动失败）
+    // 2. 探测 server 是否支持 --max-context（避免老版本遇到未知参数启动失败或静默忽略 max_context=0）
     let probe_exe = key.server_exe.clone();
     let server_caps = tokio::task::spawn_blocking(move || tools::probe_whisper_capabilities(&probe_exe))
         .await
         .unwrap_or_default();
+    if key.max_context >= 0 && !server_caps.max_context {
+        return Ok(None);
+    }
 
     let port = pick_free_port()?;
     let child = spawn_server_process(key, port, server_caps.max_context)?;
